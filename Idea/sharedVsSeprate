@@ -1,1 +1,156 @@
 
+"""
+============================================================
+PoC: Shared Bloom Filter vs Separate Bloom Filters
+============================================================
+
+PROBLEM:
+When multiple services (like DevCache and FastRateLimit) each
+keep their OWN separate bloom filter, they only know about the
+data they personally saw. So when asked "have you seen key X?",
+different services can give DIFFERENT answers for the SAME key.
+
+SOLUTION:
+Using ONE shared bloom filter instead of separate copies makes
+sure every service sees the same state and always agrees on the
+same answer for the same key.
+
+This script proves that with a simple before/after comparison.
+============================================================
+
+SCOPE OF THIS POC (intentionally kept simple):
+------------------------------------------------------------
+1. Hash functions:
+   - Here we use MD5 (with different seeds) to simulate multiple
+     hash functions, purely for demo simplicity and readability.
+   - In a real/production system, we would use faster,
+     better-distributed hash functions like MurmurHash, FNV, or
+     CityHash instead of MD5 - these are designed specifically
+     for this kind of use case and reduce collisions further.
+
+2. No API / networking:
+   - This PoC does NOT expose any HTTP/gRPC endpoint or run as a
+     separate service. It's plain in-memory Python code.
+   - The goal right now is only to prove the CONCEPT (why shared
+     state matters) - not to build the actual service yet.
+
+3. No multi-language support:
+   - This PoC is Python-only. In the real project, FastRateLimit
+     would need both Python and Java support, but that's a later
+     phase once the core idea here is validated.
+
+These are deliberate simplifications for this PoC stage, not
+oversights - each one becomes a separate, deliberate next step
+once the core problem/solution is agreed on.
+============================================================
+"""
+
+import hashlib
+
+
+class BloomFilter:
+    def __init__(self, size, hashNum):
+        self.arr = [0] * size      # bit array, all zeros initially
+        self.size = size
+        self.hashNum = hashNum     # how many hash functions to use
+
+    def _hash(self, item, seed):
+        # Combine item + seed so each seed acts like a "different"
+        # hash function. Then squeeze result into range [0, size)
+        h = hashlib.md5(f"{seed}-{item}".encode()).hexdigest()
+        return int(h, 16) % self.size
+
+    def add(self, item):
+        # For each hash function, find its position and set bit to 1
+        for seed in range(self.hashNum):
+            index = self._hash(item, seed)
+            self.arr[index] = 1
+
+    def might_contain(self, item):
+        # Check all hash positions for this item
+        for seed in range(self.hashNum):
+            index = self._hash(item, seed)
+            if self.arr[index] == 0:
+                return False   # even one 0 = definitely not present
+        return True            # all 1s = probably present
+
+
+# ============================================================
+# Fake data: pretend 10 users are hitting our system
+# ============================================================
+users = [f"user_{i}" for i in range(10)]
+
+
+# ============================================================
+# CASE 1: Separate filters (the PROBLEM)
+# ============================================================
+# Imagine a load balancer splits traffic between two services.
+# Each service only adds the users IT personally saw into its
+# OWN bloom filter.
+
+filter_service_a = BloomFilter(size=100, hashNum=3)
+filter_service_b = BloomFilter(size=100, hashNum=3)
+
+for i, user in enumerate(users):
+    if i % 2 == 0:
+        filter_service_a.add(user)   # even users seen by service A
+    else:
+        filter_service_b.add(user)   # odd users seen by service B
+
+print("=" * 55)
+print("CASE 1: Separate filters (no sharing)")
+print("=" * 55)
+
+disagreements_separate = 0
+for user in users:
+    a_result = filter_service_a.might_contain(user)
+    b_result = filter_service_b.might_contain(user)
+    match = "MATCH" if a_result == b_result else "MISMATCH"
+    if a_result != b_result:
+        disagreements_separate += 1
+    print(f"{user:10s} | Service A: {str(a_result):5s} | Service B: {str(b_result):5s} | {match}")
+
+print(f"\nTotal disagreements: {disagreements_separate} / {len(users)}\n")
+
+
+# ============================================================
+# CASE 2: Shared filter (the SOLUTION)
+# ============================================================
+# Now both services use the SAME bloom filter object. Whichever
+# service sees a user first, adds it - and the other instantly
+# "knows" about it too, since it's the same underlying memory.
+
+shared_filter = BloomFilter(size=100, hashNum=3)
+
+for user in users:
+    shared_filter.add(user)   # doesn't matter which service adds it
+
+print("=" * 55)
+print("CASE 2: Shared filter (with sharing)")
+print("=" * 55)
+
+disagreements_shared = 0
+for user in users:
+    a_result = shared_filter.might_contain(user)
+    b_result = shared_filter.might_contain(user)   # same filter, same answer
+    match = "MATCH" if a_result == b_result else "MISMATCH"
+    if a_result != b_result:
+        disagreements_shared += 1
+    print(f"{user:10s} | Service A: {str(a_result):5s} | Service B: {str(b_result):5s} | {match}")
+
+print(f"\nTotal disagreements: {disagreements_shared} / {len(users)}\n")
+
+
+# ============================================================
+# FINAL SUMMARY - this is the whole point of the PoC
+# ============================================================
+print("=" * 55)
+print("SUMMARY")
+print("=" * 55)
+print(f"Without sharing -> disagreements: {disagreements_separate} / {len(users)}")
+print(f"With sharing    -> disagreements: {disagreements_shared} / {len(users)}")
+print()
+print("Conclusion: Separate bloom filters per service cause")
+print("inconsistent answers for the same key. A shared filter")
+print("removes this inconsistency completely.")
+print("=" * 55)
